@@ -2,6 +2,7 @@
 
 A CLI for the [Bridge](https://github.com/Samsuper12/bridge-zmk-module) module that enables dynamic keyboard 
 configuration and extended features through USB connection.
+
 ---
 
 ### How to use
@@ -23,8 +24,7 @@ Use:
 ```commandline
 zmk-bridge os --cmd "set_current_os: 1"
 ```
-
-
+---
 ### Installation
 
 Install required Python libs:
