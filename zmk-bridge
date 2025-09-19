@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+
+import os.path
+import serial
+import argparse
+import sys
+import json
+import subprocess
+import os
+import re
+
+from pathlib import Path
+from typing import Dict, Any, Optional
+from google.protobuf import text_format as protobuf_text_format
+from serial.tools import list_ports
+
+bridge_proto_source = """
+syntax = "proto3";
+
+package bridge;
+
+message Request {
+    bool get_bridge_info = 1;
+    bool get_bridge_source = 2;
+
+    oneof subsystem {
+        bool placeholder = 3;
+    }
+}
+
+message Response {
+    uint32 request_id = 1;
+    bool request_status = 2;
+    string bridge_source = 3;
+    GetBridgeInfoResponse bridge_info = 4;
+    
+    oneof subsystem {
+        bool placeholder = 5;
+    }
+}
+
+message Notification {
+    oneof subsystem {
+        bool placeholder = 1;
+    }
+}
+
+message GetBridgeInfoResponse {
+    uint32 device_id = 1;
+    string bridge_version = 2;
+    string module_names = 3;
+}
+"""
+
+class UartHandler:
+    def __init__(self, port):
+        self.ser = serial.Serial(port, baudrate=115200, timeout=1)
+
+        self.FRAMING_SOF = 0xAB
+        self.FRAMING_EOF = 0xAD
+        self.FRAMING_ESC = 0xAC
+
+    def frame_encode(self, data: bytes) -> bytes:
+        framed = bytearray()
+        framed.append(self.FRAMING_SOF)
+        for b in data:
+            if b in (self.FRAMING_SOF, self.FRAMING_EOF, self.FRAMING_ESC):
+                framed.append(self.FRAMING_ESC)
+            framed.append(b)
+        framed.append(self.FRAMING_EOF)
+
+        return bytes(framed)
+
+    def frame_decode(self, data: bytes) -> bytes:
+        """Reverse operation: remove SOF/EOF and unescape payload"""
+        if not (data[0] == self.FRAMING_SOF and data[-1] == self.FRAMING_EOF):
+            raise Exception("Invalid frame")
+        payload = bytearray()
+        escape = False
+        for b in data[1:-1]:
+            if escape:
+                payload.append(b)
+                escape = False
+            elif b == self.FRAMING_ESC:
+                escape = True
+            else:
+                payload.append(b)
+
+        return bytes(payload)
+
+    def read_uart(self):
+        buf = bytearray()
+        while True:
+            b = self.ser.read(1)
+            if not b:
+                break
+            buf.extend(b)
+            if b[0] == self.FRAMING_EOF:
+                payload = self.frame_decode(buf)
+                buf.clear()
+                return payload
+
+        return None
+
+    def request_data(self, req, out_resp) -> bool:
+        data = req.SerializeToString()
+
+        framed = self.frame_encode(data)
+        self.ser.write(framed)
+        payload = self.read_uart()
+
+        if payload is None:
+            return False
+
+        out_resp.ParseFromString(payload)
+        return True
+
+class CLIConfig:
+    def __init__(self, app_name: str, config_filename: str = "config.json"):
+        self.app_name = app_name
+        self.config_filename = config_filename
+        self.os_type = self._detect_os()
+        self.config_dir = self._get_config_dir()
+        self.config_file_path = self.config_dir / config_filename
+        self.proto_dir = self._get_config_dir() / "proto"
+        self._ensure_config_structure()
+        self._load_default_bridge_proto()
+        self.proto_modules = dict()
+
+    def _detect_os(self) -> str:
+        if sys.platform.startswith('win'):
+            return 'windows'
+        elif sys.platform.startswith('darwin'):
+            return 'macos'
+        elif sys.platform.startswith('linux'):
+            return 'linux'
+        else:
+            return 'unix'  # fallback for other Unix-like systems
+
+    def _get_config_dir(self) -> Path:
+        if self.os_type == 'windows':
+            # Windows: %APPDATA%\AppName
+            base_dir = Path(os.environ.get('APPDATA', Path.home() / 'AppData' / 'Roaming'))
+            return base_dir / self.app_name
+
+        elif self.os_type == 'macos':
+            # macOS: ~/.AppName
+            return Path.home() / f'.{self.app_name}'
+
+        else:  # linux and other unix
+            # Linux/Unix: ~/.AppName (traditional CLI pattern) or ~/.config/AppName
+            # Check if XDG_CONFIG_HOME is set, otherwise use traditional dotfile approach
+            if 'XDG_CONFIG_HOME' in os.environ:
+                return Path(os.environ['XDG_CONFIG_HOME']) / self.app_name
+            else:
+                return Path.home() / f'.{self.app_name}'
+
+    def _load_default_bridge_proto(self):
+        if not os.path.exists(self.config_dir / "proto" / "bridge.proto"):
+            self.create_file("bridge.proto", bridge_proto_source, "proto")
+            self.compile_proto()
+
+    def _ensure_config_structure(self):
+        try:
+            self.config_dir.mkdir(parents=True, exist_ok=True)
+            self._create_subdirectories()
+
+            if not self.config_file_path.exists():
+                self._create_default_config()
+
+        except PermissionError:
+            raise Exception("Permission denied creating config directory: {self.config_dir}")
+        except Exception as e:
+            raise Exception(f"Error creating config structure: {e}")
+
+    def _create_subdirectories(self):
+        subdirs = [
+            'proto',
+        ]
+
+        for subdir in subdirs:
+            subdir_path = self.config_dir / subdir
+            subdir_path.mkdir(parents=True, exist_ok=True)
+
+    def _create_default_config(self):
+        default_config = {
+            "app_name": self.app_name,
+            "version": "1.0.0",
+            "os_type": self.os_type,
+            "config_dir": str(self.config_dir),
+            "device": None,
+        }
+
+        self.save_config(default_config)
+
+    def load_config(self) -> Dict[str, Any]:
+        try:
+            with open(self.config_file_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+
+        except FileNotFoundError:
+            print(f"Config file not found: {self.config_file_path}", file=sys.stderr)
+            return {}
+        except json.JSONDecodeError as e:
+            raise Exception(f"Invalid JSON in config file: {e}")
+        except Exception as e:
+            raise Exception(f"Error loading config: {e}")
+
+    def compile_proto(self):
+        proto = list(self.proto_dir.glob("*.proto"))
+        proto_files = [os.path.basename(f) for f in proto]
+        if proto_files:
+            protoc = "protoc.exe" if self.os_type == "windows" else "protoc"
+            cmd = [protoc, f"-I={self.proto_dir}", f"--python_out={self.proto_dir}"] + proto_files
+            subprocess.run(cmd, check=True)
+
+    def save_config(self, config_data: Dict[str, Any]):
+        try:
+            with open(self.config_file_path, 'w', encoding='utf-8') as f:
+                json.dump(config_data, f, indent=4, ensure_ascii=False)
+
+        except Exception as e:
+            raise Exception(f"Error saving config: {e}")
+
+    def get_config_value(self, key: str, default: Any = None) -> Any:
+        config = self.load_config()
+
+        keys = key.split('.')
+        value = config
+
+        try:
+            for k in keys:
+                value = value[k]
+            return value
+        except (KeyError, TypeError):
+            return default
+
+    def set_config_value(self, key: str, value: Any):
+        config = self.load_config()
+
+        keys = key.split('.')
+        target = config
+
+        for k in keys[:-1]:
+            if k not in target or not isinstance(target[k], dict):
+                target[k] = {}
+            target = target[k]
+
+        target[keys[-1]] = value
+        self.save_config(config)
+
+    def get_file_path(self, filename: str, subdir: Optional[str] = None) -> Path:
+        if subdir:
+            return self.config_dir / subdir / filename
+        return self.config_dir / filename
+
+    def create_file(self, filename: str, content: str = "", subdir: Optional[str] = None):
+        file_path = self.get_file_path(filename, subdir)
+
+        try:
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write(content)
+        except Exception as e:
+            raise  Exception(f"Error creating file {file_path}: {e}")
+
+    def list_proto(self):
+        return self.proto_dir.glob('*.py')
+
+    # TODO: rework this fucking shit
+    def load_proto_module(self):
+        import importlib.util
+
+        for file in self.list_proto():
+            module_name = file.stem
+
+            if module_name == "bridge_pb2":
+                continue
+
+            spec = importlib.util.spec_from_file_location(module_name, file)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = module
+            spec.loader.exec_module(module)
+
+            self.proto_modules[module_name.removesuffix("_pb2")] = module
+
+        bridge_file = next((f for f in self.proto_dir.glob('*.py') if f.name == 'bridge_pb2.py'), None)
+
+        if bridge_file:
+            module_name = bridge_file.stem
+            spec = importlib.util.spec_from_file_location(module_name, bridge_file)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = module
+            spec.loader.exec_module(module)
+
+            self.proto_modules[module_name.removesuffix("_pb2")] = module
+
+def parse_proto_files(input_string):
+        filenames = []
+        sources = []
+        lines = input_string.split('\n')
+        current_filename = None
+        current_content = []
+
+        for line in lines:
+            match = re.match(r'^file:\s*(.+?)$', line.strip(), re.IGNORECASE)
+            if match:
+                if current_filename is not None:
+                    filenames.append(current_filename)
+                    sources.append('\n'.join(current_content).strip())
+                current_filename = match.group(1).strip()
+                current_content = []
+            elif current_filename is not None:
+                current_content.append(line)
+
+        if current_filename is not None:
+            filenames.append(current_filename)
+            sources.append('\n'.join(current_content).strip())
+
+        return filenames, sources
+
+def main():
+    cli_config = CLIConfig("zmk-bridge-cli", "config.json")
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(title="modules", dest="module", required=True)
+    config_parser = subparsers.add_parser("config", help="")
+
+    config_parser.add_argument("--list", action="store_true", help="Display connected ZMK devices with the bridge module")
+    config_parser.add_argument( "--device", nargs="?", help="Specify the device to connect to")
+
+    cli_config.load_proto_module()
+
+    if cli_config.get_config_value("device") is not None:
+        proto_modules = cli_config.list_proto()
+
+        for p in proto_modules:
+            if "bridge" in p.name:
+                continue
+
+            help_str = ""
+            module_name = p.stem.removesuffix("_pb2")
+            module_parser = subparsers.add_parser(module_name, help=help_str)
+            module_parser.add_argument("--cmd", nargs="?", help="Module command")
+            module_parser.add_argument("--verbose", action="store_true", help="Response verbosity")
+
+    args = parser.parse_args()
+
+    if args.module == "config":
+        if args.list:
+            bridge_module = cli_config.proto_modules["bridge"]
+            if bridge_module is None:
+                raise Exception("Cannot find bridge module")
+
+            ports = list_ports.comports()
+            for port in ports:
+                if "CDC" in port.description or "usb" in port.device:
+                    bridge_req = bridge_module.Request()
+                    bridge_req.get_bridge_info = True
+                    bridge_resp = bridge_module.Response()
+                    try:
+                        uart = UartHandler(port.device)
+
+                        if uart.request_data(bridge_req, bridge_resp):
+                            if bridge_resp.request_status:
+                                print(f"Device: {port.device} with ID: {bridge_resp.bridge_info.device_id}:", file=sys.stdout)
+                                print(f"    - Bridge: {bridge_resp.bridge_info.bridge_version}", file=sys.stdout)
+                                print(f"    - Installed modules: {bridge_resp.bridge_info.module_names}", file=sys.stdout)
+
+                    except Exception:
+                        pass
+
+        elif args.device:
+            if not os.path.exists(args.device):
+                raise Exception(f"Device {args.device} not found")
+
+
+            bridge_module = cli_config.proto_modules["bridge"]
+            if bridge_module is None:
+                raise Exception(f"Cannot find bridge module")
+
+            uart = UartHandler(args.device)
+
+            req = bridge_module.Request()
+            req.get_bridge_source = True
+            resp = bridge_module.Response()
+
+            if not uart.request_data(req, resp):
+                raise Exception(f"No response from {args.device}")
+
+            proto_filenames, proto_sources = parse_proto_files(resp.bridge_source)
+
+            try:
+                for filename, source in zip(proto_filenames, proto_sources):
+                    full_path = os.path.join(cli_config.proto_dir, filename)
+                    with open(full_path, 'w') as f:
+                        f.write(source)
+
+            except Exception as e:
+                raise Exception(f"Failed to create files {proto_filenames}: {e}")
+
+            print(f"{args.device} has been successfully paired", file=sys.stdout)
+            cli_config.set_config_value("device", args.device)
+            cli_config.compile_proto()
+
+    else:
+        if args.cmd is None:
+            raise Exception(f"Module {args.module} does not accept empty commands")
+
+        module = cli_config.proto_modules[args.module]
+        if module is None:
+            raise Exception(f"Cannot find module {args.module}")
+
+        bridge_module = cli_config.proto_modules["bridge"]
+        if bridge_module is None:
+            raise Exception(f"Cannot find bridge module")
+
+        uart = UartHandler(cli_config.get_config_value("device"))
+
+        bridge_resp = bridge_module.Response()
+        bridge_req = bridge_module.Request()
+        protobuf_text_format.Parse(args.cmd, getattr(bridge_req, args.module))
+
+        if not uart.request_data(bridge_req, bridge_resp):
+            dev = cli_config.get_config_value("device")
+            raise Exception(f"No response from {dev}")
+
+        if args.verbose:
+            print(bridge_resp, file=sys.stdout)
+        else:
+            print(bridge_resp.request_status, file=sys.stdout)
+
+    return 0
+
+if __name__ == "__main__":
+    main()
